@@ -45,6 +45,52 @@ local function quality(item)
 	return C().GetItemQuality and C().GetItemQuality(item) or nil
 end
 
+local function itemStackSize(item)
+	local fn = (C_Item and C_Item.GetItemInfo) or _G.GetItemInfo
+	if fn and item then
+		local ok, _, _, _, _, _, _, _, stack = pcall(fn, item)
+		if ok and type(stack) == "number" and stack >= 1 then return stack end
+	end
+	return 20
+end
+
+local function freeBagSlots()
+	local fn = (C_Container and C_Container.GetContainerNumFreeSlots) or _G.GetContainerNumFreeSlots
+	if not fn then return nil end
+	local total, seen = 0, false
+	for bag = 0, 4 do
+		local ok, free, family = pcall(fn, bag)
+		if ok and type(free) == "number" then
+			seen = true
+			if family == nil or family == 0 then total = total + free end
+		end
+	end
+	return seen and total or nil
+end
+
+-- Bag space check for a get step's remaining materials (#3650): returns
+-- { need, free } when the remaining stacks exceed free standard bag slots, else nil.
+local function bagShortage(list)
+	local free = freeBagSlots()
+	if not free then return nil end
+	local need = 0
+	for _, e in ipairs(list) do
+		if not e.done then
+			local missing = max(0, (e.need or 0) - (e.have or 0))
+			if missing > 0 then
+				local stack = itemStackSize(e.item)
+				local rem = bags(e.item) % stack
+				local room = rem > 0 and (stack - rem) or 0
+				local extra = max(0, missing - room)
+				if extra > 0 then need = need + ceil(extra / stack) end
+			end
+		end
+	end
+	if need > free then return { need = need, free = free } end
+	return nil
+end
+KC.BagShortage = bagShortage
+
 -- A profession's name in the client's language.
 function KC.SkillName(line)
 	local Nearby = ns.Nav and ns.Nav.nearby
@@ -408,8 +454,8 @@ end
 -- gathering step's areas name both the veins and the herbs. `whole` (a paired step none of whose areas the character
 -- may roam yet: a later step in the step list): every area of the step and every kind they hold, whatever the rank,
 -- so its line names its kinds as the current step's does rather than the title's one sentence. `cap`: the names kept
--- (3). -> { name } (maybe empty), { NodeData index } beside it
-local function nodeKinds(view, line, whole, only, cap)
+-- (3). `allowed`: optional set of node kinds. -> { name } (maybe empty), { NodeData index } beside it
+local function nodeKinds(view, line, whole, only, cap, allowed)
 	local N = ns.Nodes
 	local wants = view and Engine.StepNodeWants and Engine.StepNodeWants(view.index)
 	if only then
@@ -447,7 +493,7 @@ local function nodeKinds(view, line, whole, only, cap)
 			-- A variant folds into its base kind; NodeData's `base` is 0 for a kind of its own (Nodes.KindsOf's `base > 0`).
 			local k = i and all[i]
 			local base = i and (k and k.base and k.base > 0 and k.base or i)
-			if base and not set[base] then
+			if base and not set[base] and (not allowed or allowed[i]) then
 				set[base] = true
 				list[#list + 1] = base
 			end
@@ -593,10 +639,16 @@ end
 -- Kingsblood and Wild Steelbloom" where the step's first herbs grow elsewhere (#5471: the arrow's label named Royal
 -- Mage, Briarthorn and Stranglekelp, and led to Terral's Watch, where Kingsblood and Wild Steelbloom grow). nil
 -- without nodes, or none the client can name.
-function KC.AreaAction(goal, c)
-	local line = goal and goal.skillLine
+function KC.AreaAction(line, c, matchDrops)
 	if not (c and c.nodes and (line == 182 or line == 186)) then return nil end
-	local names = nodeKinds(nil, line, true, c.nodes)
+	-- A crafting route can collect a smelted bar. Compare its area's drops instead of the goal's item.
+	local N, allowed = ns.Nodes, nil
+	if matchDrops and type(c.items) == "string" and N and N.KindsOf then
+		local items = {}
+		for id in c.items:gmatch("%d+") do items[#items + 1] = tonumber(id) end
+		if items[1] then allowed = N.KindsOf({ line = line, items = items }) end
+	end
+	local names = nodeKinds(nil, line, true, c.nodes, nil, allowed)
 	if #names == 0 then return nil end
 	local words
 	if line == 186 and (not GetLocale or GetLocale():sub(1, 2) == "en") then
@@ -896,7 +948,7 @@ function KC.Areas(s, gi, goal)
 	local kindLine = KC.KIND_LINE[verb]
 	for _, e in ipairs(list) do e.kinds = kindLine and KC.AreaKinds(kindLine, cands[e.i], v.pair) or nil end
 	-- `pair`: a paired gathering step's areas, which hold both skills' veins and herbs (Engine.AreaChoices).
-	return { verb = verb, pair = v.pair, list = list, safeFrom = #list == 0 and v.safeFrom or nil, safeZone = #list == 0 and v.safeZone or nil, out = out, what = item and itemName(item) or nil,
+	return { verb = verb, pair = v.pair, list = list, safeFrom = #list == 0 and v.safeFrom or nil, safeZone = #list == 0 and v.safeZone or nil, skillFrom = #list == 0 and v.skillFrom or nil, out = out, what = item and itemName(item) or nil,
 		step = s, goalIndex = gi }
 end
 
@@ -951,6 +1003,7 @@ M.get = function(view, kind)
 				local p = type(gv.progress) == "table" and gv.progress or nil
 				e.need = p and p.max or a.needOf(goal)
 				e.have = min(p and p.cur or bags(goal.item), e.need)
+				e.taken = gv.status ~= "done" and a.takenFrom and a.takenFrom(goal) or nil
 			end
 			local w
 			-- A gather way that needs a gathering profession the character lacks (and the guide does not train:
@@ -1000,8 +1053,14 @@ M.get = function(view, kind)
 		e.need = e.need or 0
 		e.have = e.have or 0
 		e.done = e.status == "done"
+		if e.taken and not e.done then
+			local t = e.taken
+			local npc = t.npc and ((ns.Names and ns.Names.Npc and ns.Names.Npc(t.npc)) or t.name) or nil
+			e.ways = { { way = t.where, npc = npc, map = t.map, goalIndex = e.goalIndex, current = true } }
+		end
+		e.taken = nil
 	end
-	return { items = list, covers = covers }
+	return { items = list, covers = covers, bagShort = bagShortage(list) }
 end
 
 -- A specialisation choice (a step whose `spec` goals each pick one: docs/GUIDE_FORMAT.md, "Specialisations"): the
@@ -1146,8 +1205,9 @@ M.shopping = function(view, kind)
 	if not (G and view) then return nil end
 	local sec = a.sectionOf(view.index)
 	local rows, at = {}, {}
+	local applies = a.shoppingStepApplies or a.stepApplies
 	for s, step in ipairs(G.steps) do
-		if a.sectionOf(s) == sec and a.stepApplies(step) then
+		if a.sectionOf(s) == sec and applies(step) then
 			for _, goal in ipairs(step.goals or {}) do
 				if materialGoal(goal) and a.goalApplies(goal) then
 					local r = at[goal.item]
