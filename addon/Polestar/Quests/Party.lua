@@ -1674,8 +1674,8 @@ end
 -- A class of theirs that can bring you along (Party.Following().help): a mage's portal to the
 -- capital their step is in, a warlock's summon when you're in another zone than they are.
 -- Class ids as the game's (ClassId): 8 mage, 9 warlock. The portals' levels as Classic's.
-local CLASS_MAGE, CLASS_WARLOCK, SUMMON_LEVEL = 8, 9, 20
-local CAPITALS = {
+local BRING = { MAGE = 8, WARLOCK = 9, SUMMON = 20 }
+BRING.CAPITALS = {
 	[1454] = { "Orgrimmar", 40 }, [1458] = { "Undercity", 40 }, [1456] = { "Thunder Bluff", 50 },
 	[1453] = { "Stormwind", 40 }, [1455] = { "Ironforge", 40 }, [1457] = { "Darnassus", 50 },
 }
@@ -1693,7 +1693,7 @@ end
 local function capitalOf(g, t)
 	local step = g and g.steps and g.steps[t]
 	for _, goal in ipairs(step and step.goals or {}) do
-		if type(goal) == "table" and CAPITALS[goal.map] then return goal.map end
+		if type(goal) == "table" and BRING.CAPITALS[goal.map] then return goal.map end
 	end
 	return nil
 end
@@ -1714,15 +1714,15 @@ local function followHelp()
 	if not (u and u.class and u.level) then return setHelp(nil) end
 	local C = ns.Compat
 	local mine = C.GetUnitZone and C.GetUnitZone("player")
-	if u.class == CLASS_MAGE then
+	if u.class == BRING.MAGE then
 		local G = ns.Guides
 		local g = follow.guide and G and G.Get and G.Get(follow.guide)
 		local at = m.at
 		local t = g and at and Party.StepFor(g, at)
 		local city = t and capitalOf(g, t)
-		local cap = city and CAPITALS[city]
+		local cap = city and BRING.CAPITALS[city]
 		if cap and u.level >= cap[2] and mine and mine ~= city then return setHelp({ kind = "portal", city = cap[1] }) end
-	elseif u.class == CLASS_WARLOCK and u.level >= SUMMON_LEVEL then
+	elseif u.class == BRING.WARLOCK and u.level >= BRING.SUMMON then
 		local unit = memberUnit(follow.key)
 		local theirs = unit and C.GetUnitZone and C.GetUnitZone(unit)
 		if mine and theirs and mine ~= theirs then return setHelp({ kind = "summon" }) end
@@ -2039,25 +2039,24 @@ Party.FollowHold = followHold
 -- following?"). Only when you could follow them (Party.SyncOffer: their
 -- guide is yours to open, for your character, with their step in it), never
 -- while following. Nothing follows unasked.
-local followAsked = {} -- roster key -> true: asked this session
-local resumeWho -- whom you followed before the /reload (Party.RestoreOwn at login): asked to go on
+-- The offer's state: asked = roster key -> true, asked this session; resumeWho = whom you
+-- followed before the /reload (Party.RestoreOwn at login), asked to go on.
+local OFFER = { RETRY = 3, TRIES = 20, asked = {}, tries = {}, waits = {} }
 -- Not askable yet (your guides still loading, another dialog up): asked
--- again OFFER_RETRY seconds later, up to OFFER_TRIES times, rather than at
+-- again OFFER.RETRY seconds later, up to OFFER.TRIES times, rather than at
 -- their next step, which may be a long way off.
-local OFFER_RETRY, OFFER_TRIES = 3, 20
-local offerTries, offerWaits = {}, {}
 local offerFollow
 local function offerLater(key)
-	if offerWaits[key] or (offerTries[key] or 0) >= OFFER_TRIES or not C_Timer then return end
-	offerWaits[key] = true
-	offerTries[key] = (offerTries[key] or 0) + 1
-	ns.After(OFFER_RETRY, function()
-		offerWaits[key] = nil
+	if OFFER.waits[key] or (OFFER.tries[key] or 0) >= OFFER.TRIES or not C_Timer then return end
+	OFFER.waits[key] = true
+	OFFER.tries[key] = (OFFER.tries[key] or 0) + 1
+	ns.After(OFFER.RETRY, function()
+		OFFER.waits[key] = nil
 		if members[key] then offerFollow(key) end
 	end)
 end
 function offerFollow(key)
-	if follow or followAsked[key] then return end
+	if follow or OFFER.asked[key] then return end
 	local m = members[key]
 	local at = m and m.at
 	if not at then return end
@@ -2069,7 +2068,7 @@ function offerFollow(key)
 	local step = g and t and g.steps[t]
 	local where = g and (g.title or g.id) or tostring(at.guide)
 	if step and type(step.title) == "string" and step.title ~= "" then where = where .. " · " .. step.title end
-	local again = resumeWho ~= nil and resumeWho == name
+	local again = OFFER.resumeWho ~= nil and OFFER.resumeWho == name
 	local text = L["%s runs Polestar and is on %s."]:format(name, where) .. "\n\n"
 		.. (again and L["You were following them before the reload. Go on following?"]
 			or L["Here to help them? Join their guide: yours shows their step as they go, even quests you've done."])
@@ -2078,10 +2077,10 @@ function offerFollow(key)
 	local W = ns.Widgets
 	if not (W and W.Modal and W.ModalShown) then return end
 	if W.ModalShown() then return offerLater(key) end
-	followAsked[key], offerTries[key] = true, nil
+	OFFER.asked[key], OFFER.tries[key] = true, nil
 	W.Modal({ title = L["Party"], text = text, unasked = true, action = join, cancel = L["Not now"],
 		onAccept = function() Party.Follow(name) end })
-	if again then resumeWho = nil end
+	if again then OFFER.resumeWho = nil end
 end
 Party.OfferFollow = offerFollow
 
@@ -2089,7 +2088,7 @@ Party.OfferFollow = offerFollow
 if ns.OnLogin then
 	ns.OnLogin(function()
 		ns.After(1, function()
-			if not follow and ns.CharState().followFrom then resumeWho = Party.RestoreOwn() end
+			if not follow and ns.CharState().followFrom then OFFER.resumeWho = Party.RestoreOwn() end
 			-- Members whose step came while your guides loaded: asked now.
 			for key in pairs(members) do offerFollow(key) end
 		end)
